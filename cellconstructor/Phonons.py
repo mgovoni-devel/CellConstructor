@@ -1982,7 +1982,8 @@ class Phonons:
 
 
     def ExtractRandomStructures(self, size=1, T=0, isolate_atoms = [], project_on_vectors = None,
-                    lock_low_w = False, remove_non_isolated_atoms = False, sobol = False, sobol_scramble = False, sobol_scatter = 0.0):
+                    lock_low_w = False, remove_non_isolated_atoms = False, sobol = False, sobol_scramble = False, sobol_scatter = 0.0,
+                    classical_limit = False):
         """
         EXTRACT RANDOM STRUCTURES
         =========================
@@ -2011,6 +2012,8 @@ class Phonons:
                 Set the optional scrambling of the generated numbers taken from the Sobol sequence.
             sobol_scatter : real (0.0 to 1) (Deafault = 0.0)
                 Set the scatter parameter to displace the Sobol positions randommly.
+            classical_limit : bool, optional (Default = False)
+                Set the classical limit in the covariance matrix, useful to exclude nuclear quantum effects.
 
         Returns
         -------
@@ -2077,28 +2080,82 @@ class Phonons:
             raise ValueError(ERR_MSG)
 
         n_modes = len(ws)
-        if T == 0:
-            a_mu = 1 / np.sqrt(2* ws) * BOHR_TO_ANGSTROM
+
+        #
+        # define a stable coth function
+        #
+
+        def stable_coth(x, small_thr=1e-6, large_thr=20.0):
+            x = np.asarray(x, dtype=float64)
+            ax = np.abs(x)
+            out = np.empty_like(x)
+
+            small = ax < small_thr
+            large = ax > large_thr
+            mid   = ~(small | large)
+
+            # x ~ 0: coth x ≈ 1/x + x/3 - x^3/45 (Taylor)
+            out[small] = 1.0/x[small] + x[small]/3.0 - (x[small]**3)/45.0
+
+            # x large: coth x ≈ sign(x) * (1 + 2 e^{-2|x|})
+            out[large] = np.sign(x[large]) * (1.0 + 2.0*np.exp(-2.0*ax[large]))
+
+            # mid range: direct use of 1/tanh
+            out[mid] = 1.0/np.tanh(x[mid])
+            return out
+
+        #
+        # compute the stddev: amu
+        #
+
+        if classical_limit:
+           #
+           # classical limit, amu = sqrt ( KbT / (ws*ws) )
+           #
+           amu = np.sqrt( (K_to_Ry * T) / (ws*ws) ) * BOHR_TO_ANGSTROM
         else:
-            beta = 1 / (K_to_Ry*T)
-            a_mu = 1 / np.sqrt( np.tanh(beta*ws / 2) *2* ws) * BOHR_TO_ANGSTROM
+           #
+           # quantum, amu = sqrt( coth(ws/(2*K_to_Ry*T)) / (2*ws) )
+           #
+           if T == 0 :
+              # limit T->0: tanh->1,  amu = sqrt(1/(2*ws))
+              amu = np.sqrt(1.0/(2.0*ws)) * BOHR_TO_ANGSTROM
+           else:
+              x = ws / (2.0 * K_to_Ry * T)
+              cothx = stable_coth(x)
+              amu = np.sqrt(cothx/(2.0*ws)) * BOHR_TO_ANGSTROM
+
+        #if T == 0:
+        #    a_mu = 1 / np.sqrt(2* ws) * BOHR_TO_ANGSTROM
+        #else:
+        #    beta = 1 / (K_to_Ry*T)
+        #    a_mu = 1 / np.sqrt( np.tanh(beta*ws / 2) *2* ws) * BOHR_TO_ANGSTROM
 
         # Prepare the random numbers
         size = int(size)
         if (not sobol):
-            rand = np.random.normal(size = (size, n_modes))
+            rand = np.random.normal(size = (size, n_modes), scale = amu)
         elif (sobol):
-            rand = sobol_norm_rand(size, n_modes, scramble = sobol_scramble, sobol_salt = sobol_scatter) # ***** Diegom_test ******
+            z = sobol_norm_rand(size, n_modes, scramble = sobol_scramble, sobol_salt = sobol_scatter) # ***** Diegom_test ******
+            rand = z * amu
         else:
             raise ValueError('sobol is not True or False') # This should never raise
 
-        # Get the masses for the final multiplication
-        mass1 = np.tile(super_structure.get_masses_array(), (3, 1)).T.ravel()
+        # Repeat 3 times each mass and evaluate 1/sqrt
+        inv_sqrt_mass = 1.0 / np.sqrt(np.repeat(super_structure.get_masses_array(), 3)) # shape: (3N,)
+
+        ## Get the masses for the final multiplication
+        #mass1 = np.tile(super_structure.get_masses_array(), (3, 1)).T.ravel()
 
         # TODO: I believe this is the heavy part of the extraction
-        total_coords = np.einsum("ij, i, j, kj->ik", pol_vects, 1/np.sqrt(mass1), a_mu, rand)
-
-
+        total_coords = np.empty((pol_vects.shape[0], rand.shape[0]), dtype=pol_vects.dtype)
+        np.einsum("ij,i,kj->ik",
+          pol_vects,         # (3N, n_modes)
+          inv_sqrt_mass,     # (3N,)
+          rand,              # (size, n_modes)
+          out=total_coords,  # preallocated total_coords
+          optimize=True)     # enable optimization
+        #total_coords = np.einsum("ij, i, kj->ik", pol_vects, 1/np.sqrt(mass1), rand)
 
         # Project the displacements along the selected modes
         if not project_on_vectors is None:
