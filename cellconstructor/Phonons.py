@@ -1983,7 +1983,7 @@ class Phonons:
 
     def ExtractRandomStructures(self, size=1, T=0, isolate_atoms = [], project_on_vectors = None,
                     lock_low_w = False, remove_non_isolated_atoms = False, sobol = False, sobol_scramble = False, sobol_scatter = 0.0,
-                    classical_limit = False):
+                    classical_limit = False, zg_disp = False):
         """
         EXTRACT RANDOM STRUCTURES
         =========================
@@ -2014,6 +2014,8 @@ class Phonons:
                 Set the scatter parameter to displace the Sobol positions randommly.
             classical_limit : bool, optional (Default = False)
                 Set the classical limit in the covariance matrix, useful to exclude nuclear quantum effects.
+            zg_disp : bool, optional (Default = False)
+                Use the Zacharias-Giustino special displacement. Only works with size=1.
 
         Returns
         -------
@@ -2085,45 +2087,93 @@ class Phonons:
         # define a stable coth function
         #
 
-        def stable_coth(x, small_thr=1e-6, large_thr=20.0):
-            x = np.asarray(x, dtype=float64)
+        def stable_coth(x, small_thr=1e-4, large_thr=10.0):
+            """
+            Numerically stable evaluation of the hyperbolic cotangent (coth).
+        
+            Computes coth(x) = cosh(x) / sinh(x) using stable approximations
+            for very small and very large |x| to avoid overflow or loss of precision.
+        
+            Parameters
+            ----------
+            x : array_like
+                Input value or array of values.
+            small_thr : float, optional
+                Threshold below which to use the Taylor expansion around 0.
+                Default is 1e-4.
+            large_thr : float, optional
+                Threshold above which to use the asymptotic expansion for large |x|.
+                Default is 10.0.
+        
+            Returns
+            -------
+            out : ndarray or float
+                coth(x), computed in a numerically stable way.
+                Returns a scalar if input is scalar.
+        
+            Notes
+            -----
+            Approximations used:
+                - For |x| < small_thr:
+                    coth(x) ≈ 1/x + x/3 - x^3/45
+                - For |x| > large_thr:
+                    coth(x) ≈ sign(x) * (1 + 2 * exp(-2|x|))
+                - Otherwise: coth(x) = 1 / tanh(x)
+        
+            Examples
+            --------
+            >>> stable_coth(0.1)
+            10.033311...
+            >>> xs = np.linspace(-5, 5, 100)
+            >>> np.allclose(stable_coth(xs), 1/np.tanh(xs))
+            True
+            """
+            scalar_input = np.isscalar(x)
+            x = np.atleast_1d(np.asarray(x, dtype=np.float64))
             ax = np.abs(x)
             out = np.empty_like(x)
-
+        
             small = ax < small_thr
             large = ax > large_thr
             mid   = ~(small | large)
-
-            # x ~ 0: coth x ≈ 1/x + x/3 - x^3/45 (Taylor)
+        
+            # |x| small: use Taylor expansion
+            # coth(x) ≈ 1/x + x/3 - x^3/45
             out[small] = 1.0/x[small] + x[small]/3.0 - (x[small]**3)/45.0
-
-            # x large: coth x ≈ sign(x) * (1 + 2 e^{-2|x|})
-            out[large] = np.sign(x[large]) * (1.0 + 2.0*np.exp(-2.0*ax[large]))
-
-            # mid range: direct use of 1/tanh
-            out[mid] = 1.0/np.tanh(x[mid])
-            return out
+        
+            # |x| large: use asymptotic expansion
+            # coth(x) ≈ sign(x) * (1 + 2 * exp(-2|x|))
+            out[large] = np.sign(x[large]) * (1.0 + 2.0 * np.exp(-2.0 * ax[large]))
+        
+            # intermediate values: direct computation
+            out[mid] = 1.0 / np.tanh(x[mid])
+        
+            # handle x = 0 explicitly to avoid NaN or inf warnings
+            out[np.isclose(x, 0.0)] = np.inf
+        
+            return out[0] if scalar_input else out
 
         #
-        # compute the stddev: amu
+        # compute the stddev: a_mu
         #
 
         if classical_limit:
            #
-           # classical limit, amu = sqrt ( KbT / (ws*ws) )
+           # classical limit, a_mu = sqrt ( KbT / (ws*ws) )
            #
-           amu = np.sqrt( (K_to_Ry * T) / (ws*ws) ) * BOHR_TO_ANGSTROM
+           a_mu = np.sqrt( (K_to_Ry * T) / (ws*ws) )
         else:
            #
-           # quantum, amu = sqrt( coth(ws/(2*K_to_Ry*T)) / (2*ws) )
+           # quantum, a_mu = sqrt( coth(ws/(2*K_to_Ry*T)) / (2*ws) )
            #
-           if T == 0 :
-              # limit T->0: tanh->1,  amu = sqrt(1/(2*ws))
-              amu = np.sqrt(1.0/(2.0*ws)) * BOHR_TO_ANGSTROM
+           if np.isclose(T, 0.0) :
+              # limit T->0: tanh->1,  a_mu = sqrt(1/(2*ws))
+              a_mu = np.sqrt( 1.0/(2.0*ws) ) 
            else:
-              x = ws / (2.0 * K_to_Ry * T)
-              cothx = stable_coth(x)
-              amu = np.sqrt(cothx/(2.0*ws)) * BOHR_TO_ANGSTROM
+              cothx = stable_coth( ws / (2.0 * K_to_Ry * T) )
+              a_mu = np.sqrt( cothx/(2.0*ws) ) 
+        #
+        a_mu *= BOHR_TO_ANGSTROM
 
         #if T == 0:
         #    a_mu = 1 / np.sqrt(2* ws) * BOHR_TO_ANGSTROM
@@ -2133,29 +2183,28 @@ class Phonons:
 
         # Prepare the random numbers
         size = int(size)
-        if (not sobol):
-            rand = np.random.normal(size = (size, n_modes), scale = amu)
-        elif (sobol):
-            z = sobol_norm_rand(size, n_modes, scramble = sobol_scramble, sobol_salt = sobol_scatter) # ***** Diegom_test ******
-            rand = z * amu
-        else:
-            raise ValueError('sobol is not True or False') # This should never raise
+        if zg_vector and (size != 1):
+               raise ValueError("Error, zg_vector allowed only with size = 1")
+        if zg_disp:
+            rand = np.ones(size = (1, n_modes)) 
+            for j in range(n_modes) : 
+               if j%2 == 1 : 
+                  rand[0,j] *= -1
+               else: pass
+        else: 
+            if (not sobol):
+               rand = np.random.normal(size = (size, n_modes))
+            elif (sobol):
+               rand = sobol_norm_rand(size, n_modes, scramble = sobol_scramble, sobol_salt = sobol_scatter) # ***** Diegom_test ******
+            else:
+               raise ValueError('sobol is not True or False') # This should never raise
 
-        # Repeat 3 times each mass and evaluate 1/sqrt
-        inv_sqrt_mass = 1.0 / np.sqrt(np.repeat(super_structure.get_masses_array(), 3)) # shape: (3N,)
-
-        ## Get the masses for the final multiplication
-        #mass1 = np.tile(super_structure.get_masses_array(), (3, 1)).T.ravel()
+        # Get the masses for the final multiplication
+        mass1 = np.tile(super_structure.get_masses_array(), (3, 1)).T.ravel()
 
         # TODO: I believe this is the heavy part of the extraction
-        total_coords = np.empty((pol_vects.shape[0], rand.shape[0]), dtype=pol_vects.dtype)
-        np.einsum("ij,i,kj->ik",
-          pol_vects,         # (3N, n_modes)
-          inv_sqrt_mass,     # (3N,)
-          rand,              # (size, n_modes)
-          out=total_coords,  # preallocated total_coords
-          optimize=True)     # enable optimization
-        #total_coords = np.einsum("ij, i, kj->ik", pol_vects, 1/np.sqrt(mass1), rand)
+        total_coords = np.einsum("ij, i, j, kj->ik", pol_vects, 1/np.sqrt(mass1), a_mu, rand)
+
 
         # Project the displacements along the selected modes
         if not project_on_vectors is None:
@@ -2197,6 +2246,7 @@ class Phonons:
 
 
         return final_structures
+
 
     def GetHarmonicFreeEnergy(self, T, allow_imaginary_freq = False, w_pols = None):
         """
